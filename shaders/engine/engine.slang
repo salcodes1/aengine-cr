@@ -8,10 +8,10 @@ __include entrypoints;
 // A framebuffer is a user struct generic over its access mode, whose fields
 // are Targets:
 //
-//     struct GBuffer<A : IAccess> { Target<A, RGBA8> albedo; Target<A, RGBA16F> normal; }
+//     struct GBuffer<A : IAccess> { Target<A, RGBA8> albedo; Target<A, RGBA16F> normal; Target<A, RGBA16F> position; }
 //
 // GBuffer<Read> as a pass field means the pass samples it; GBuffer<Write> as a
-// pass's Output means the pass renders into it. The engine derives pass order
+// pass's Framebuffer means the pass renders into it. The engine derives pass order
 // from these reads and writes.
 // ---------------------------------------------------------------------------
 
@@ -50,54 +50,92 @@ public struct Screen<A : IAccess>
 
 public interface IMaterial {}
 
-public struct MaterialInput
+public struct FragmentContext
 {
+    public float time;
+    public float4 fragCoord;
+    public bool frontFace;
+}
+
+// Vertex and Fragment RAW inputs
+
+public struct VertexStageIn
+{
+    public float3 position : POSITION;
+    public float3 normal : NORMAL;
+    public float2 uv : TEXCOORD0;
+}
+
+public struct FragmentStageIn
+{
+    public float4 fragCoord : SV_Position;
+    public bool frontFace : SV_IsFrontFace;
+}
+
+// Vertex Data (cross-stage varyings)
+
+public interface IObjectVertexData {
+    __init(VertexStageIn in, ObjectData object, float4x4 viewProj);
+}
+
+public struct StandardObjectPassVertexData : IObjectVertexData
+{
+    public float4 position : SV_Position;
     public float2 uv;
     public float3 normal;
     public float3 worldPos;
-    public float  time;
-    public float4 fragCoord;
+
+    public __init(VertexStageIn in, ObjectData object, float4x4 viewProj) {
+        float4 world = mul(object.model, float4(in.position, 1));
+        position = mul(viewProj, world);
+        worldPos = world.xyz;
+        normal = mul((float3x3)object.model, in.normal);
+        uv = in.uv;
+    }
 }
 
-// ---------------------------------------------------------------------------
-// Passes
-// ---------------------------------------------------------------------------
-
-public interface IObjectPass<M : IMaterial>
+public struct FullscreenPassVertexData
 {
-    associatedtype Output;
+    public float4 position : SV_Position;
+    public float2 uv;
+}
 
-    /// The view-projection objects are drawn with: usually the camera's
-    /// (`object.viewProj`), but a pass can draw from elsewhere, e.g. a light.
+//===========
+// Pass definitions
+//===========
+
+// How the entry points call a pass. The pass families below fill this in
+// through extensions in entrypoints.slang, so user passes never write it.
+public interface IRenderPass
+{
+    associatedtype VertexIn;    // what the vertex stage reads
+    associatedtype VertexData;  // varyings
+    associatedtype Resources;   // what the draw binds besides the pass
+    associatedtype Framebuffer;
+    VertexData vert(VertexIn vin, Resources resources);
+    Framebuffer frag(VertexData v, FragmentStageIn fin, Resources resources);
+}
+
+public interface IObjectPass : IRenderPass
+{
+    associatedtype Material : IMaterial;
+    associatedtype ObjectVertex : IObjectVertexData;
+
+    // TODO: move the ability to override viewProj somewhere else where
+    // it makes more sense
     float4x4 viewProj(ObjectData object);
-
-    Output shade(MaterialInput input, M material);
+    Framebuffer shade(ObjectVertex vertex, FragmentContext ctx, Material material);
 }
 
-public interface IFullscreenPass
+public interface IFullscreenPass : IRenderPass
 {
-    associatedtype Output;
-    Output shade(float2 uv);
+    Framebuffer shade(float2 uv);
 }
 
 public struct ObjectData
 {
     public float4x4 model;
     public float4x4 viewProj;
-    public float    time;
+    public float time;
 }
 
-public struct ObjectVertexOut
-{
-    public float4 position : SV_Position;
-    public float2 uv;
-    public float3 normal;
-    public float3 worldPos;
-    public float  time;
-}
-
-public struct FullscreenVertexOut
-{
-    public float4 position : SV_Position;
-    public float2 uv;
-}
