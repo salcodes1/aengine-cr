@@ -110,15 +110,32 @@ public interface IRenderPass
 {
     associatedtype VertexIn;    // what the vertex stage reads
     associatedtype VertexData;  // varyings
-    associatedtype Resources;   // what the draw binds besides the pass
     associatedtype Framebuffer;
-    VertexData vert(VertexIn vin, Resources resources);
-    Framebuffer frag(VertexData v, FragmentStageIn fin, Resources resources);
+    VertexData vert(VertexIn vin);
+    Framebuffer frag(VertexData v, FragmentStageIn fin);
 }
 
-public interface IObjectPass : IRenderPass
+//===========
+// Capabilities: what a pass accepts from the draw. Each one names its type
+// and requires the field that holds it; Slang gives every such buffer its own
+// binding, and the engine fills it per draw.
+//===========
+
+// The pass draws objects: the draw binds each object's data.
+public interface IAcceptsObject
+{
+    property ConstantBuffer<ObjectData> object { get; }
+}
+
+// The pass draws objects that carry a material of this type.
+public interface IAcceptsMaterial
 {
     associatedtype Material : IMaterial;
+    property ConstantBuffer<Material> material { get; }
+}
+
+public interface IObjectPass : IRenderPass, IAcceptsObject, IAcceptsMaterial
+{
     associatedtype ObjectVertex : IObjectVertexData;
 
     // TODO: move the ability to override viewProj somewhere else where

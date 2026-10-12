@@ -36,11 +36,12 @@ struct ConcretePass
 
     std::vector<TargetBinding> reads;
     std::vector<TargetBinding> writes;
+    std::map<std::string, int> capabilities; // capability buffer field -> binding
 };
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(MaterialParameter, name, type)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(TargetBinding, framebuffer, target, index)
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(ConcretePass, name, material, vertProgram, fragProgram, reads, writes)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(ConcretePass, name, material, vertProgram, fragProgram, reads, writes, capabilities)
 
 static std::string fullName(TypeReflection *t)
 {
@@ -102,8 +103,28 @@ static void reflect(EntryPointReflection *frag, ConcretePass &out)
                 bindings.push_back({baseName(fullName(p[t - 1]->getTypeLayout()->getType())), p[t]->getName(), int(index)});
         };
     };
+    const auto slot = ParameterCategory::DescriptorTableSlot;
     for (int i = 0; i < frag->getParameterCount(); i++)
-        walk(frag->getParameterByIndex(i), ParameterCategory::DescriptorTableSlot, 0, path, into(out.reads));
+    {
+        VariableLayoutReflection *param = frag->getParameterByIndex(i);
+        walk(param, slot, 0, path, into(out.reads));
+
+        // Capabilities are buffer fields of the pass (the one ConstantBuffer
+        // parameter); Slang gives each its own binding.
+        if (param->getTypeLayout()->getKind() != TypeReflection::Kind::ConstantBuffer)
+            continue;
+        VariableLayoutReflection *elem = param->getTypeLayout()->getElementVarLayout();
+        // "self": the pass's own uniform block, which only exists if it has plain data
+        if (elem->getTypeLayout()->getSize(ParameterCategory::Uniform) > 0)
+            out.capabilities["self"] = int(param->getOffset(slot) +
+                                           param->getTypeLayout()->getContainerVarLayout()->getOffset(slot));
+        for (int j = 0; j < elem->getTypeLayout()->getFieldCount(); j++)
+        {
+            VariableLayoutReflection *f = elem->getTypeLayout()->getFieldByIndex(j);
+            if (f->getTypeLayout()->getKind() == TypeReflection::Kind::ConstantBuffer)
+                out.capabilities[f->getName()] = int(param->getOffset(slot) + elem->getOffset(slot) + f->getOffset(slot));
+        }
+    }
     walk(frag->getResultVarLayout(), ParameterCategory::VaryingOutput, 0, path, into(out.writes));
 }
 
@@ -199,6 +220,7 @@ int main(int argc, char *argv[])
 
     ProgramLayout *layout = demoModule->getLayout();
     TypeReflection *iRenderPass = layout->findTypeByName("IRenderPass");
+    TypeReflection *iAcceptsMaterial = layout->findTypeByName("IAcceptsMaterial");
 
     std::vector<std::string> structNames, genericNames;
     DeclReflection *decls = demoModule->getModuleReflection();
@@ -230,7 +252,9 @@ int main(int argc, char *argv[])
 
         ConcretePass p;
         p.name = baseName(typeName);
-        TypeReflection *material = layout->findTypeByName((typeName + ".Material").c_str());
+        TypeReflection *material = layout->isSubType(t, iAcceptsMaterial)
+                                       ? layout->findTypeByName((typeName + ".Material").c_str())
+                                       : nullptr;
         if (material)
             p.material = fullName(material);
         if (!compiler.compile(t, p))

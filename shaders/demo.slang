@@ -78,6 +78,8 @@ struct LightingPass : IFullscreenPass
 struct XRayPass<M : IXRay> : IObjectPass
 {
     typealias Material = M;
+    ConstantBuffer<ObjectData> object;
+    ConstantBuffer<M> material;
     GBuffer<Read> gbuffer;
     float3 cameraPos;
 
@@ -107,6 +109,8 @@ struct XRayPass<M : IXRay> : IObjectPass
 struct GBufferPass<M : ILit> : IObjectPass
 {
     typealias Material = M;
+    ConstantBuffer<ObjectData> object;
+    ConstantBuffer<M> material;
     typealias ObjectVertex = StandardObjectPassVertexData;
     typealias Framebuffer = GBuffer<Write>;
     float4x4 viewProj(ObjectData object) { return object.viewProj; }
@@ -128,6 +132,8 @@ struct GBufferPass<M : ILit> : IObjectPass
 struct ShadowPass<M : IShadowCaster> : IObjectPass
 {
     typealias Material = M;
+    ConstantBuffer<ObjectData> object;
+    ConstantBuffer<M> material;
     float4x4 lightViewProj;
 
     typealias ObjectVertex = StandardObjectPassVertexData;
