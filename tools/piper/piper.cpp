@@ -12,19 +12,41 @@ using namespace slang;
 using json = nlohmann::json;
 using Slang::ComPtr;
 
-struct MaterialParameter
+// A uniform field and its (std140) byte offset in its buffer.
+struct Field
 {
     std::string name;
     std::string type;
+    int offset;
 };
 
-// A framebuffer target bound at `index`: a texture binding when read, an
-// output location when written.
-struct TargetBinding
+// The contents of a uniform buffer.
+struct Layout
+{
+    int size;
+    std::vector<Field> fields;
+};
+
+// A uniform buffer bound to a pass.
+struct Buffer : Layout
+{
+    int binding;
+};
+
+struct VertexAttribute
+{
+    std::string name;
+    std::string semantic;
+    int location;
+    std::string type;
+};
+
+// A framebuffer (schema) bound to a pass: each target's texture binding when
+// read, its output location when written.
+struct FramebufferBinding
 {
     std::string framebuffer;
-    std::string target;
-    int index;
+    std::map<std::string, int> targets;
 };
 
 struct ConcretePass
@@ -34,14 +56,26 @@ struct ConcretePass
     std::string vertProgram;
     std::string fragProgram;
 
-    std::vector<TargetBinding> reads;
-    std::vector<TargetBinding> writes;
-    std::map<std::string, int> capabilities; // capability buffer field -> binding
+    std::vector<VertexAttribute> vertexInputs;
+    std::map<std::string, FramebufferBinding> reads; // slot (pass field) -> framebuffer
+    FramebufferBinding write;
+    std::map<std::string, Buffer> capabilities; // "self" or capability buffer field -> buffer
+    json options;                               // attributes: {name: {field: value}}
 };
 
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(MaterialParameter, name, type)
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(TargetBinding, framebuffer, target, index)
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(ConcretePass, name, material, vertProgram, fragProgram, reads, writes, capabilities)
+struct Framebuffer
+{
+    std::map<std::string, std::string> targets; // target -> format
+    json options;
+};
+
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Field, name, type, offset)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Layout, size, fields)
+NLOHMANN_DEFINE_DERIVED_TYPE_NON_INTRUSIVE(Buffer, Layout, binding)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(VertexAttribute, name, semantic, location, type)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(FramebufferBinding, framebuffer, targets)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(ConcretePass, name, material, vertProgram, fragProgram, vertexInputs, reads, write, capabilities, options)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Framebuffer, targets, options)
 
 static std::string fullName(TypeReflection *t)
 {
@@ -78,36 +112,75 @@ static void walk(VariableLayoutReflection *var, ParameterCategory category, size
     path.pop_back();
 }
 
-// Index of the Target the leaf at the end of `path` belongs to, or -1.
-// The variable before it holds the target, i.e. is the framebuffer.
-static int targetIndex(const Path &path)
+// Index of the target (an ITarget<Read> or ITarget<Write>) the leaf at the end
+// of `path` belongs to, or -1. The variable before it holds the target, i.e.
+// is the framebuffer.
+static int targetIndex(const Path &path, ProgramLayout *layout)
 {
+    TypeReflection *read = layout->findTypeByName("ITarget<Read>");
+    TypeReflection *write = layout->findTypeByName("ITarget<Write>");
     for (int i = int(path.size()) - 1; i > 0; i--)
-        if (baseName(fullName(path[i]->getTypeLayout()->getType())) == "Target")
+    {
+        TypeReflection *t = path[i]->getTypeLayout()->getType();
+        if (layout->isSubType(t, read) || layout->isSubType(t, write))
             return i;
+    }
     return -1;
 }
 
-// Fills the pass's framebuffer reads and writes from the fragment stage: the
-// Targets in its parameters are read (texture bindings), the Targets in its
-// result are written (output locations).
-static void reflect(EntryPointReflection *frag, ConcretePass &out)
+// The plain-data fields of a struct and their offsets; resource and buffer
+// fields take no uniform space and are left out.
+static Layout uniformLayout(TypeLayoutReflection *type)
 {
-    Path path;
-    auto into = [](std::vector<TargetBinding> &bindings)
+    const auto uniform = ParameterCategory::Uniform;
+    Layout l{int(type->getSize(uniform)), {}};
+    for (int i = 0; i < type->getFieldCount(); i++)
     {
-        return [&bindings](const Path &p, size_t index)
+        VariableLayoutReflection *f = type->getFieldByIndex(i);
+        if (f->getTypeLayout()->getSize(uniform) > 0)
+            l.fields.push_back({f->getName(), fullName(f->getTypeLayout()->getType()), int(f->getOffset(uniform))});
+    }
+    return l;
+}
+
+// The vertex attributes the (linked) vertex stage reads: every varying input
+// with a semantic, at its location.
+static void reflectVertex(ProgramLayout *layout, ConcretePass &out)
+{
+    EntryPointReflection *vert = layout->getEntryPointByIndex(0);
+    Path path;
+    for (int i = 0; i < vert->getParameterCount(); i++)
+        walk(vert->getParameterByIndex(i), ParameterCategory::VaryingInput, 0, path, [&](const Path &p, size_t location)
         {
-            int t = targetIndex(p);
-            if (t > 0)
-                bindings.push_back({baseName(fullName(p[t - 1]->getTypeLayout()->getType())), p[t]->getName(), int(index)});
-        };
+            if (const char *semantic = p.back()->getSemanticName())
+                out.vertexInputs.push_back({p.back()->getName(), semantic, int(location),
+                                            fullName(p.back()->getTypeLayout()->getType())});
+        });
+}
+
+// Fills the pass's framebuffer reads and writes and its buffers from the
+// (linked) fragment stage: the targets in its parameters are read (texture
+// bindings), the targets in its result are written (output locations).
+static void reflectFragment(ProgramLayout *layout, ConcretePass &out)
+{
+    EntryPointReflection *frag = layout->getEntryPointByIndex(0);
+    Path path;
+    // The variable holding a target is the framebuffer: a slot when read.
+    auto bind = [](FramebufferBinding &fb, const Path &p, int t, size_t index)
+    {
+        fb.framebuffer = baseName(fullName(p[t - 1]->getTypeLayout()->getType()));
+        fb.targets[p[t]->getName()] = int(index);
     };
     const auto slot = ParameterCategory::DescriptorTableSlot;
     for (int i = 0; i < frag->getParameterCount(); i++)
     {
         VariableLayoutReflection *param = frag->getParameterByIndex(i);
-        walk(param, slot, 0, path, into(out.reads));
+        walk(param, slot, 0, path, [&](const Path &p, size_t index)
+        {
+            int t = targetIndex(p, layout);
+            if (t > 0)
+                bind(out.reads[p[t - 1]->getName()], p, t, index);
+        });
 
         // Capabilities are buffer fields of the pass (the one ConstantBuffer
         // parameter); Slang gives each its own binding.
@@ -116,16 +189,72 @@ static void reflect(EntryPointReflection *frag, ConcretePass &out)
         VariableLayoutReflection *elem = param->getTypeLayout()->getElementVarLayout();
         // "self": the pass's own uniform block, which only exists if it has plain data
         if (elem->getTypeLayout()->getSize(ParameterCategory::Uniform) > 0)
-            out.capabilities["self"] = int(param->getOffset(slot) +
-                                           param->getTypeLayout()->getContainerVarLayout()->getOffset(slot));
+            out.capabilities["self"] = {uniformLayout(elem->getTypeLayout()),
+                                        int(param->getOffset(slot) +
+                                            param->getTypeLayout()->getContainerVarLayout()->getOffset(slot))};
         for (int j = 0; j < elem->getTypeLayout()->getFieldCount(); j++)
         {
             VariableLayoutReflection *f = elem->getTypeLayout()->getFieldByIndex(j);
             if (f->getTypeLayout()->getKind() == TypeReflection::Kind::ConstantBuffer)
-                out.capabilities[f->getName()] = int(param->getOffset(slot) + elem->getOffset(slot) + f->getOffset(slot));
+                out.capabilities[f->getName()] = {uniformLayout(f->getTypeLayout()->getElementTypeLayout()),
+                                                  int(param->getOffset(slot) + elem->getOffset(slot) + f->getOffset(slot))};
         }
     }
-    walk(frag->getResultVarLayout(), ParameterCategory::VaryingOutput, 0, path, into(out.writes));
+    walk(frag->getResultVarLayout(), ParameterCategory::VaryingOutput, 0, path, [&](const Path &p, size_t index)
+    {
+        int t = targetIndex(p, layout);
+        if (t > 0)
+            bind(out.write, p, t, index);
+    });
+}
+
+using Enums = std::map<std::string, std::vector<std::string>>; // enum -> case names
+
+// A type's attributes as {name: {field: value}}. Each attribute is a struct
+// named <name>Attribute whose fields give the argument names and types.
+static json options(TypeReflection *t, ProgramLayout *layout, const Enums &enums)
+{
+    json out = json::object();
+    for (int i = 0; i < t->getUserAttributeCount(); i++)
+    {
+        UserAttribute *a = t->getUserAttributeByIndex(i);
+        TypeReflection *def = layout->findTypeByName((std::string(a->getName()) + "Attribute").c_str());
+        json args = json::object();
+        for (int j = 0; j < a->getArgumentCount(); j++)
+        {
+            VariableReflection *field = def->getFieldByIndex(j);
+            std::string type = fullName(field->getType());
+            int value = 0;
+            a->getArgumentValueInt(j, &value);
+            if (enums.count(type))
+                args[field->getName()] = enums.at(type).at(value);
+            else if (type == "bool")
+                args[field->getName()] = value != 0;
+            else
+                args[field->getName()] = value;
+        }
+        out[a->getName()] = args;
+    }
+    return out;
+}
+
+// Enum case names, in declaration order, for every enum in `module`.
+static void collectEnums(IModule *module, Enums &enums)
+{
+    DeclReflection *decls = module->getModuleReflection();
+    for (int i = 0; i < decls->getChildrenCount(); i++)
+    {
+        DeclReflection *e = decls->getChild(i);
+        if (e->getKind() != DeclReflection::Kind::Enum)
+            continue;
+        auto &cases = enums[e->getName()];
+        for (int j = 0; j < e->getChildrenCount(); j++)
+        {
+            const char *name = e->getChild(j)->getName();
+            if (name && name[0] != '$') // skip synthesized members
+                cases.push_back(name);
+        }
+    }
 }
 
 // Compiles a pass type through the engine's vert<P>/frag<P> entry points.
@@ -170,7 +299,8 @@ struct Compiler
         out.fragProgram = code(fragLinked);
         if (out.vertProgram.empty() || out.fragProgram.empty())
             return false;
-        reflect(fragLinked->getLayout()->getEntryPointByIndex(0), out);
+        reflectVertex(vertLinked->getLayout(), out);
+        reflectFragment(fragLinked->getLayout(), out);
         return true;
     }
 };
@@ -211,8 +341,14 @@ int main(int argc, char *argv[])
 
     ////
 
-    IModule *engineModule = session->loadModule("engine");
-    IModule *demoModule = session->loadModule("demo");
+    ComPtr<IBlob> diag;
+    IModule *engineModule = session->loadModule("engine", diag.writeRef());
+    IModule *demoModule = engineModule ? session->loadModule("demo", diag.writeRef()) : nullptr;
+    if (!demoModule)
+    {
+        std::cerr << (diag ? (const char *)diag->getBufferPointer() : "failed to load the shader modules\n");
+        return 1;
+    }
 
     Compiler compiler{session, demoModule};
     engineModule->findEntryPointByName("vert", compiler.vert.writeRef());
@@ -221,6 +357,8 @@ int main(int argc, char *argv[])
     ProgramLayout *layout = demoModule->getLayout();
     TypeReflection *iRenderPass = layout->findTypeByName("IRenderPass");
     TypeReflection *iAcceptsMaterial = layout->findTypeByName("IAcceptsMaterial");
+    Enums enums;
+    collectEnums(engineModule, enums);
 
     std::vector<std::string> structNames, genericNames;
     DeclReflection *decls = demoModule->getModuleReflection();
@@ -243,7 +381,7 @@ int main(int argc, char *argv[])
             typeNames.push_back(generic + "<" + arg + ">");
 
     std::vector<ConcretePass> passes;
-    std::map<std::string, std::vector<MaterialParameter>> materials;
+    std::map<std::string, Layout> materials;
     for (auto &typeName : typeNames)
     {
         TypeReflection *t = layout->findTypeByName(typeName.c_str());
@@ -257,20 +395,40 @@ int main(int argc, char *argv[])
                                        : nullptr;
         if (material)
             p.material = fullName(material);
+        p.options = options(t, layout, enums);
         if (!compiler.compile(t, p))
             continue;
         passes.push_back(p);
 
-        if (material && !materials.count(*p.material))
+        // A material's layout is the same in every pass that draws with it.
+        if (material)
+            materials[*p.material] = p.capabilities.at("material");
+    }
+
+    // The framebuffer schemas the passes use: each target's format (the
+    // Target's second type argument) and the schema's options.
+    std::map<std::string, Framebuffer> framebuffers;
+    for (auto &p : passes)
+    {
+        std::vector<std::string> names = {p.write.framebuffer};
+        for (auto &[slot, read] : p.reads)
+            names.push_back(read.framebuffer);
+        for (auto &name : names)
         {
-            auto &params = materials[*p.material];
-            for (int i = 0; i < material->getFieldCount(); i++)
-                params.push_back({material->getFieldByIndex(i)->getName(), fullName(material->getFieldByIndex(i)->getType())});
+            if (framebuffers.count(name))
+                continue;
+            // Any access works for the description; a target's format is its type.
+            TypeReflection *schema = layout->findTypeByName((name + "<Write>").c_str());
+            Framebuffer &fb = framebuffers[name];
+            for (int i = 0; i < schema->getFieldCount(); i++)
+                fb.targets[schema->getFieldByIndex(i)->getName()] = baseName(fullName(schema->getFieldByIndex(i)->getType()));
+            fb.options = options(schema, layout, enums);
         }
     }
 
     json out;
     out["materials"] = materials;
+    out["framebuffers"] = framebuffers;
     out["passes"] = passes;
     std::cout << out.dump(2) << "\n";
 

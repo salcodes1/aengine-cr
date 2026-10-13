@@ -18,7 +18,7 @@ struct PresentPass : IFullscreenPass
         c = c / (1 + c);                    // Reinhard
         c = pow(c, float3(1.0 / 2.2));      // gamma
         Framebuffer o;
-        o.color = Target<Write, RGBA8>(float4(c, 1));
+        o.color = { float4(c, 1) };
         return o;
     }
 }
@@ -42,13 +42,13 @@ struct LightingPass : IFullscreenPass
         Framebuffer o;
         if (albedo.a == 0)                  // nothing was drawn here
         {
-            o.color = Target<Write, RGBA16F>(float4(sky, 1));
+            o.color = { float4(sky, 1) };
             return o;
         }
         float3 n   = normalize(gbuffer.normal.sample(uv).xyz);
         float3 p   = gbuffer.position.sample(uv).xyz;
         float  ndl = saturate(dot(n, normalize(-lightDir)));
-        o.color = Target<Write, RGBA16F>(float4(albedo.rgb * (ambient + lightColor * ndl * lit(p)), 1));
+        o.color = { float4(albedo.rgb * (ambient + lightColor * ndl * lit(p)), 1) };
         return o;
     }
 
@@ -75,6 +75,8 @@ struct LightingPass : IFullscreenPass
 }
 
 /// Draws IXRay objects where something else hides them, over the lit image.
+[Blend(BlendMode.AlphaOver)]      // drawn over the lit image
+[Depth(CompareOp.Always, false)]  // shows what is hidden: no depth test
 struct XRayPass<M : IXRay> : IObjectPass
 {
     typealias Material = M;
@@ -99,7 +101,7 @@ struct XRayPass<M : IXRay> : IObjectPass
             discard;                                    // this object isn't x-rayed right now
         float scan = 0.65 + 0.35 * sin(v.worldPos.y * 30 - input.time * 4);
         Framebuffer o;
-        o.color = Target<Write, RGBA16F>(float4(x.color * scan, 1));
+        o.color = { float4(x.color * scan, 1) };
         return o;
     }
 }
@@ -121,9 +123,9 @@ struct GBufferPass<M : ILit> : IObjectPass
         // to get the necessary data to fill the GBuffer
         LitData s = material.lit(v, input);
         Framebuffer o;
-        o.albedo   = Target<Write, RGBA8>(float4(s.albedo, 1));
-        o.normal   = Target<Write, RGBA16F>(float4(s.normal, 0));
-        o.position = Target<Write, RGBA16F>(float4(v.worldPos, 1));
+        o.albedo   = { float4(s.albedo, 1) };
+        o.normal   = { float4(s.normal, 0) };
+        o.position = { float4(v.worldPos, 1) };
         return o;
     }
 }
@@ -146,7 +148,7 @@ struct ShadowPass<M : IShadowCaster> : IObjectPass
         float4 clip = mul(lightViewProj, float4(v.worldPos, 1));
         float  depth = clip.z / clip.w * 0.5 + 0.5;
         Framebuffer o;
-        o.depth = Target<Write, R32F>(float4(1 + depth, 0, 0, 0));   // 0 stays "nothing here"
+        o.depth = { float4(1 + depth, 0, 0, 0) };   // 0 stays "nothing here"
         return o;
     }
 }
@@ -155,19 +157,19 @@ struct ShadowPass<M : IShadowCaster> : IObjectPass
 
 struct GBuffer<A : IAccess>
 {
-    Target<A, RGBA8>   albedo;
-    Target<A, RGBA16F> normal;
-    Target<A, RGBA16F> position;
+    RGBA8<A>   albedo;
+    RGBA16F<A> normal;
+    RGBA16F<A> position;
 }
 
 struct ShadowMap<A : IAccess>
 {
-    Target<A, R32F> depth;
+    R32F<A> depth;
 }
 
 struct HDRBuffer<A : IAccess>
 {
-    Target<A, RGBA16F> color;
+    RGBA16F<A> color;
 }
 
 // ===== Concepts =====
