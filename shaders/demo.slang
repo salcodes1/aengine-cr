@@ -1,4 +1,4 @@
-// A user pipeline: concepts, materials, framebuffers and passes. Nothing here
+// A user pipeline: concepts, materials and passes. Nothing here
 // mentions entry points, bindings or pass order; the engine derives them.
 // The passes are declared out of order on purpose.
 import engine;
@@ -8,65 +8,57 @@ import engine;
 /// Tonemaps the lit image onto the window.
 struct PresentPass : IFullscreenPass
 {
-    HDRBuffer<Read> hdr;
+    Sampler2D hdr;
     float exposure;
 
-    typealias Framebuffer = Screen<Write>;
-    Framebuffer shade(float2 uv)
+    struct Output { float4 screen; }
+    Output shade(float2 uv)
     {
-        float3 c = hdr.color.sample(uv).rgb * exposure;
+        float3 c = hdr.Sample(uv).rgb * exposure;
         c = c / (1 + c);                    // Reinhard
         c = pow(c, float3(1.0 / 2.2));      // gamma
-        Framebuffer o;
-        o.color = { float4(c, 1) };
-        return o;
+        return { float4(c, 1) };
     }
 }
 
-/// Deferred lighting: one directional light plus ambient.
-struct LightingPass : IFullscreenPass
+/// Deferred lighting: one light plus ambient.
+struct LightingPass<L : ILight> : IFullscreenPass
 {
-    GBuffer<Read>   gbuffer;
-    ShadowMap<Read> shadow;
-    float4x4 lightViewProj;
+    ConstantBuffer<L> light;
+    Sampler2D albedo, normal, position;
+    Sampler2D shadow;                       // rendered by ShadowPass from the same light
     float  shadowBias;
-    float3 lightDir;
-    float3 lightColor;
     float3 ambient;
     float3 sky;
 
-    typealias Framebuffer = HDRBuffer<Write>;
-    Framebuffer shade(float2 uv)
+    struct Output { [RGBA16F] float4 hdr; }
+    Output shade(float2 uv)
     {
-        float4 albedo = gbuffer.albedo.sample(uv);
-        Framebuffer o;
-        if (albedo.a == 0)                  // nothing was drawn here
-        {
-            o.color = { float4(sky, 1) };
-            return o;
-        }
-        float3 n   = normalize(gbuffer.normal.sample(uv).xyz);
-        float3 p   = gbuffer.position.sample(uv).xyz;
-        float  ndl = saturate(dot(n, normalize(-lightDir)));
-        o.color = { float4(albedo.rgb * (ambient + lightColor * ndl * lit(p)), 1) };
-        return o;
+        float4 a = albedo.Sample(uv);
+        if (a.a == 0)                       // nothing was drawn here
+            return { float4(sky, 1) };
+        float3 n   = normalize(normal.Sample(uv).xyz);
+        float3 p   = position.Sample(uv).xyz;
+        LightData l = light.incoming(p);
+        float  ndl  = saturate(dot(n, l.dir));
+        return { float4(a.rgb * (ambient + l.color * ndl * visibility(p)), 1) };
     }
 
     /// 1 when the light reaches world position p, 0 in shadow; 3x3 PCF.
-    float lit(float3 p)
+    float visibility(float3 p)
     {
-        float4 clip = mul(lightViewProj, float4(p, 1));
+        float4 clip = mul(light.shadowView().viewProj, float4(p, 1));
         float3 ndc  = clip.xyz / clip.w;
         float2 suv  = ndc.xy * 0.5 + 0.5;
         float  d    = ndc.z * 0.5 + 0.5;
         if (any(suv < 0) || any(suv > 1) || d > 1)
             return 1;
-        float2 texel = 1 / shadow.depth.size();
+        float2 texel = 1 / size(shadow);
         float sum = 0;
         for (int y = -1; y <= 1; y++)
             for (int x = -1; x <= 1; x++)
             {
-                float stored = shadow.depth.sample(suv + float2(x, y) * texel).r;
+                float stored = shadow.Sample(suv + float2(x, y) * texel).r;
                 // 0 = nothing drawn there; otherwise ShadowPass stored 1 + depth
                 sum += (stored == 0 || d - shadowBias <= stored - 1) ? 1 : 0;
             }
@@ -80,29 +72,24 @@ struct LightingPass : IFullscreenPass
 struct XRayPass<M : IXRay> : IObjectPass
 {
     typealias Material = M;
-    ConstantBuffer<ObjectData> object;
     ConstantBuffer<M> material;
-    GBuffer<Read> gbuffer;
-    float3 cameraPos;
+    ViewData view;
+    Sampler2D albedo, position;
 
-    typealias ObjectVertex = StandardObjectPassVertexData;
-    typealias Framebuffer = HDRBuffer<Write>;
-    float4x4 viewProj(ObjectData object) { return object.viewProj; }
-    Framebuffer shade(ObjectVertex v, FragmentContext input, M material)
+    struct Output { [RGBA16F] float4 hdr; }
+    Output shade(Surface s)
     {
-        float2 uv = input.fragCoord.xy / gbuffer.position.size();
-        if (gbuffer.albedo.sample(uv).a == 0)
+        float2 uv = s.fragCoord.xy / size(position);
+        if (albedo.Sample(uv).a == 0)
             discard;                                    // nothing in front
-        float3 visible = gbuffer.position.sample(uv).xyz;
-        if (distance(cameraPos, v.worldPos) <= distance(cameraPos, visible) + 0.01)
+        float3 visible = position.Sample(uv).xyz;
+        if (distance(view.position, s.vertex.worldPos) <= distance(view.position, visible) + 0.01)
             discard;                                    // this part isn't hidden
-        XRayData x = material.xray(v, input);
+        XRayData x = material.xray(s);
         if (!x.visible)
             discard;                                    // this object isn't x-rayed right now
-        float scan = 0.65 + 0.35 * sin(v.worldPos.y * 30 - input.time * 4);
-        Framebuffer o;
-        o.color = { float4(x.color * scan, 1) };
-        return o;
+        float scan = 0.65 + 0.35 * sin(s.vertex.worldPos.y * 30 - frame.time * 4);
+        return { float4(x.color * scan, 1) };
     }
 }
 
@@ -111,85 +98,69 @@ struct XRayPass<M : IXRay> : IObjectPass
 struct GBufferPass<M : ILit> : IObjectPass
 {
     typealias Material = M;
-    ConstantBuffer<ObjectData> object;
     ConstantBuffer<M> material;
-    typealias ObjectVertex = StandardObjectPassVertexData;
-    typealias Framebuffer = GBuffer<Write>;
-    float4x4 viewProj(ObjectData object) { return object.viewProj; }
+    ViewData view;
 
-    Framebuffer shade(ObjectVertex v, FragmentContext input, M material)
+    struct Output
+    {
+        float4 albedo;
+        [RGBA16F] float4 normal;
+        [RGBA16F] float4 position;
+    }
+    Output shade(Surface s)
     {
         // call the material's lit method that comes from implementing ILit
         // to get the necessary data to fill the GBuffer
-        LitData s = material.lit(v, input);
-        Framebuffer o;
-        o.albedo   = { float4(s.albedo, 1) };
-        o.normal   = { float4(s.normal, 0) };
-        o.position = { float4(v.worldPos, 1) };
-        return o;
+        LitData l = material.lit(s);
+        return { float4(l.albedo, 1), float4(l.normal, 0), float4(s.vertex.worldPos, 1) };
     }
 }
 
 /// Renders depth as seen from the light.
-struct ShadowPass<M : IShadowCaster> : IObjectPass
+struct ShadowPass<M : IShadowCaster, L : ILight> : IObjectPass
 {
     typealias Material = M;
-    ConstantBuffer<ObjectData> object;
     ConstantBuffer<M> material;
-    float4x4 lightViewProj;
+    ConstantBuffer<L> light;
+    property ViewData view { get { return light.shadowView(); } }
 
-    typealias ObjectVertex = StandardObjectPassVertexData;
-    typealias Framebuffer = ShadowMap<Write>;
-    float4x4 viewProj(ObjectData object) { return lightViewProj; }
-    Framebuffer shade(ObjectVertex v, FragmentContext input, M material)
+    struct Output { [R32F] float4 shadow; }
+    Output shade(Surface s)
     {
-        if (material.shadow(v, input).alpha < 0.5)
+        if (material.shadow(s).alpha < 0.5)
             discard;                                    // cutouts cast no shadow
-        float4 clip = mul(lightViewProj, float4(v.worldPos, 1));
+        float4 clip = mul(view.viewProj, float4(s.vertex.worldPos, 1));
         float  depth = clip.z / clip.w * 0.5 + 0.5;
-        Framebuffer o;
-        o.depth = { float4(1 + depth, 0, 0, 0) };   // 0 stays "nothing here"
-        return o;
+        return { float4(1 + depth, 0, 0, 0) };      // 0 stays "nothing here"
     }
-}
-
-// ===== Framebuffers =====
-
-struct GBuffer<A : IAccess>
-{
-    RGBA8<A>   albedo;
-    RGBA16F<A> normal;
-    RGBA16F<A> position;
-}
-
-struct ShadowMap<A : IAccess>
-{
-    R32F<A> depth;
-}
-
-struct HDRBuffer<A : IAccess>
-{
-    RGBA16F<A> color;
 }
 
 // ===== Concepts =====
 
 struct LitData { float3 albedo; float3 normal; }
 
-interface ILit : IMaterial { LitData lit(StandardObjectPassVertexData v, FragmentContext input); }
+interface ILit : IMaterial { LitData lit(Surface s); }
 
 struct XRayData { float3 color; bool visible; }
 
-interface IXRay : IMaterial { XRayData xray(StandardObjectPassVertexData v, FragmentContext input); }
+interface IXRay : IMaterial { XRayData xray(Surface s); }
 
 struct ShadowData { float alpha; }
 
-interface IShadowCaster : IMaterial { ShadowData shadow(StandardObjectPassVertexData v, FragmentContext input); }
+interface IShadowCaster : IMaterial { ShadowData shadow(Surface s); }
+
+struct LightData { float3 color; float3 dir; }  // radiance reaching a point, and the direction to the light
+
+interface ILight
+{
+    ViewData shadowView();                      // where its shadow map is rendered from
+    LightData incoming(float3 p);
+}
 
 // Every lit material casts an opaque shadow unless it says otherwise.
 extension<T : ILit> T : IShadowCaster
 {
-    ShadowData shadow(StandardObjectPassVertexData v, FragmentContext input) { return { 1.0 }; }
+    ShadowData shadow(Surface s) { return { 1.0 }; }
 }
 
 //===== Materials
@@ -200,18 +171,18 @@ struct EnemyMaterial : ILit, IXRay
     float3 xrayColor;
     bool xrayVisible;
 
-    LitData lit(StandardObjectPassVertexData v, FragmentContext input)
+    LitData lit(Surface s)
     {
         // this material wants to participate in lighting, so it provides the required data
         // for the pass(es) that do that
-        return LitData(color, v.normal);
+        return { color, s.vertex.normal };
     }
 
-    XRayData xray(StandardObjectPassVertexData v, FragmentContext input)
+    XRayData xray(Surface s)
     {
         // a material can participate in more than one "feature"/"aspect" of rendering;
         // e.g. objects with this material also gets drawn in the X-Ray pass
-        return XRayData(xrayColor, xrayVisible);
+        return { xrayColor, xrayVisible };
     }
 }
 
@@ -220,11 +191,11 @@ struct CheckerMaterial : ILit
     float3 colorA;
     float3 colorB;
     float  scale;
-    LitData lit(StandardObjectPassVertexData v, FragmentContext input)
+    LitData lit(Surface s)
     {
-        float2 cell = floor(v.uv * scale);
+        float2 cell = floor(s.vertex.uv * scale);
         bool odd = fmod(cell.x + cell.y, 2) != 0;
-        return { odd ? colorA : colorB, v.normal };
+        return { odd ? colorA : colorB, s.vertex.normal };
     }
 }
 
@@ -232,9 +203,25 @@ struct PulseMaterial : ILit
 {
     float3 color;
     float  speed;
-    LitData lit(StandardObjectPassVertexData v, FragmentContext input)
+    LitData lit(Surface s)
     {
-        float glow = 0.6 + 0.4 * sin(input.time * speed);
-        return { color * glow, v.normal };
+        float glow = 0.6 + 0.4 * sin(frame.time * speed);
+        return { color * glow, s.vertex.normal };
+    }
+}
+
+//===== Lights
+
+struct DirectionalLight : ILight
+{
+    ViewData view;                              // an orthographic view along the light
+    float3 direction;
+    float3 color;
+
+    ViewData shadowView() { return view; }
+
+    LightData incoming(float3 p)
+    {
+        return { color, normalize(-direction) };
     }
 }

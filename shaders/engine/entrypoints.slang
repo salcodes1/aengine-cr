@@ -1,9 +1,9 @@
 implementing engine;
 
 // One entry-point pair for every pass. Each specialization (e.g.
-// vert<GBufferPass<CheckerMaterial>>) is one GL program. Everything bound
-// lives in the pass: its own data, the framebuffers it reads, and the
-// buffers of its capabilities.
+// vert<GBufferPass<CheckerMaterial>>) is one GL program. What's bound is the
+// pass (its own data, the targets it reads, its material) and the engine's
+// global data.
 
 [shader("vertex")]
 public P.VertexData vert<P : IRenderPass>(P.VertexIn vin, ConstantBuffer<P> pass)
@@ -12,7 +12,7 @@ public P.VertexData vert<P : IRenderPass>(P.VertexIn vin, ConstantBuffer<P> pass
 }
 
 [shader("fragment")]
-public P.Framebuffer frag<P : IRenderPass>(P.VertexData v, FragmentStageIn fin, ConstantBuffer<P> pass)
+public P.Output frag<P : IRenderPass>(P.VertexData v, FragmentStageIn fin, ConstantBuffer<P> pass)
 {
     return pass.frag(v, fin);
 }
@@ -21,43 +21,37 @@ public P.Framebuffer frag<P : IRenderPass>(P.VertexData v, FragmentStageIn fin, 
 
 public extension<T : IObjectPass> T
 {
-    public typealias VertexIn = VertexStageIn;
-    public typealias VertexData = T.ObjectVertex;
+    public typealias VertexIn = ObjectVertexIn;
+    public typealias VertexData = ObjectVertex;
 
-    // Default: the vertex data builds itself with the pass's viewProj
-    public T.ObjectVertex vert(VertexStageIn vin)
+    public ObjectVertex vert(ObjectVertexIn vin)
     {
-        return T.ObjectVertex(vin, object, viewProj(object));
+        return ObjectVertex(vin, object, view);
     }
 
-    public T.Framebuffer frag(T.ObjectVertex v, FragmentStageIn fin)
+    public T.Output frag(ObjectVertex v, FragmentStageIn fin)
     {
-        FragmentContext ctx = { object.time, fin.fragCoord, fin.frontFace };
-        return shade(v, ctx, material);
+        Surface s = { v, fin.fragCoord, fin.frontFace };
+        return shade(s);
     }
 }
 
 //=== Fullscreen passes: a fullscreen triangle, nothing bound besides the pass
 
-public struct FullscreenVertexIn
-{
-    public float2 position : POSITION;
-}
-
 public extension<T : IFullscreenPass> T
 {
     public typealias VertexIn = FullscreenVertexIn;
-    public typealias VertexData = FullscreenPassVertexData;
+    public typealias VertexData = FullscreenVertex;
 
-    public FullscreenPassVertexData vert(FullscreenVertexIn vin)
+    public FullscreenVertex vert(FullscreenVertexIn vin)
     {
-        FullscreenPassVertexData o;
+        FullscreenVertex o;
         o.position = float4(vin.position, 0, 1);
         o.uv = vin.position * 0.5 + 0.5;
         return o;
     }
 
-    public T.Framebuffer frag(FullscreenPassVertexData v, FragmentStageIn fin)
+    public T.Output frag(FullscreenVertex v, FragmentStageIn fin)
     {
         return shade(v.uv);
     }

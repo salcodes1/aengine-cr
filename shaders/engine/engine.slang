@@ -3,52 +3,27 @@ module engine;
 __include entrypoints;
 
 // ---------------------------------------------------------------------------
-// Framebuffers
+// Targets
 //
-// A framebuffer is a user struct generic over its access mode, whose fields
-// are targets of some format:
-//
-//     struct GBuffer<A : IAccess> { RGBA8<A> albedo; RGBA16F<A> normal; RGBA16F<A> position; }
-//
-// GBuffer<Read> as a pass field is a slot the pass samples
-// (gbuffer.albedo.sample(uv)); GBuffer<Write> as a pass's Framebuffer is what
-// it renders into (o.albedo = { color }). Which framebuffer instance fills a
-// slot is decided by the engine.
+// A pass declares what it renders as its own Output struct, one float4 per
+// target. A target's name is its identity across the pipeline: a pass reads
+// it through a Sampler2D field of the same name. The format is an attribute
+// on the output field (RGBA8 when absent). `screen` is the window.
 // ---------------------------------------------------------------------------
 
-public interface IAccess { associatedtype Texel; }
-public struct Read  : IAccess { public typealias Texel = Sampler2D<float4>; }
-public struct Write : IAccess { public typealias Texel = float4; }
+[__AttributeUsage(_AttributeTargets.Var)] public struct RGBA16FAttribute {}
+[__AttributeUsage(_AttributeTargets.Var)] public struct RGB10A2Attribute {}
+[__AttributeUsage(_AttributeTargets.Var)] public struct R32FAttribute {}
 
-// A target: one attachment of a framebuffer, in some format.
-public interface ITarget<A : IAccess>
+public float2 size(Sampler2D t)
 {
-    property A.Texel texel { get; }
-}
-public struct RGBA8<A : IAccess>   : ITarget<A> { public A.Texel texel; }
-public struct RGBA16F<A : IAccess> : ITarget<A> { public A.Texel texel; }
-public struct RGB10A2<A : IAccess> : ITarget<A> { public A.Texel texel; }
-public struct R32F<A : IAccess>    : ITarget<A> { public A.Texel texel; }
-
-public extension<T : ITarget<Read>> T
-{
-    public float4 sample(float2 uv) { return texel.Sample(uv); }
-
-    public float2 size()
-    {
-        float w, h;
-        texel.GetDimensions(w, h);
-        return float2(w, h);
-    }
-}
-
-public struct Screen<A : IAccess>
-{
-    public RGBA8<A> color;
+    float w, h;
+    t.GetDimensions(w, h);
+    return float2(w, h);
 }
 
 // ---------------------------------------------------------------------------
-// Options: fixed-function state a pass (or framebuffer) is written for,
+// Options: fixed-function state a pass is written for,
 // declared with attributes. Absent attributes mean the engine's defaults.
 // ---------------------------------------------------------------------------
 
@@ -65,22 +40,45 @@ public struct DepthAttribute { CompareOp test; bool write; }
 [__AttributeUsage(_AttributeTargets.Struct)]
 public struct CullAttribute { CullMode mode; }
 
-public interface IMaterial {}
+// ---------------------------------------------------------------------------
+// Engine data, split by how often it changes. What the engine defines is
+// global; what depends on the pass (its view, its material) is a pass field.
+// ---------------------------------------------------------------------------
 
-public struct FragmentContext
+// Per frame: bound once.
+public struct FrameData
 {
     public float time;
-    public float4 fragCoord;
-    public bool frontFace;
+}
+public ConstantBuffer<FrameData> frame;
+
+// Per object: bound for each draw of an object pass.
+public struct ObjectData
+{
+    public float4x4 model;
+}
+public ConstantBuffer<ObjectData> object;
+
+// Per view: where a pass renders from (the camera, or a light for shadows).
+// A pass that needs one holds it as a field.
+public struct ViewData
+{
+    public float4x4 viewProj;
+    public float3 position;
 }
 
 // Vertex and Fragment RAW inputs
 
-public struct VertexStageIn
+public struct ObjectVertexIn
 {
     public float3 position : POSITION;
     public float3 normal : NORMAL;
     public float2 uv : TEXCOORD0;
+}
+
+public struct FullscreenVertexIn
+{
+    public float2 position : POSITION;
 }
 
 public struct FragmentStageIn
@@ -91,30 +89,34 @@ public struct FragmentStageIn
 
 // Vertex Data (cross-stage varyings)
 
-public interface IObjectVertexData {
-    __init(VertexStageIn in, ObjectData object, float4x4 viewProj);
-}
-
-public struct StandardObjectPassVertexData : IObjectVertexData
+public struct ObjectVertex
 {
     public float4 position : SV_Position;
     public float2 uv;
     public float3 normal;
     public float3 worldPos;
 
-    public __init(VertexStageIn in, ObjectData object, float4x4 viewProj) {
+    public __init(ObjectVertexIn in, ObjectData object, ViewData view) {
         float4 world = mul(object.model, float4(in.position, 1));
-        position = mul(viewProj, world);
+        position = mul(view.viewProj, world);
         worldPos = world.xyz;
         normal = mul((float3x3)object.model, in.normal);
         uv = in.uv;
     }
 }
 
-public struct FullscreenPassVertexData
+public struct FullscreenVertex
 {
     public float4 position : SV_Position;
     public float2 uv;
+}
+
+// What a material sees of the fragment it shades.
+public struct Surface
+{
+    public ObjectVertex vertex;
+    public float4 fragCoord;
+    public bool frontFace;
 }
 
 //===========
@@ -127,49 +129,24 @@ public interface IRenderPass
 {
     associatedtype VertexIn;    // what the vertex stage reads
     associatedtype VertexData;  // varyings
-    associatedtype Framebuffer;
+    associatedtype Output;
     VertexData vert(VertexIn vin);
-    Framebuffer frag(VertexData v, FragmentStageIn fin);
+    Output frag(VertexData v, FragmentStageIn fin);
 }
 
-//===========
-// Capabilities: what a pass accepts from the draw. Each one names its type
-// and requires the field that holds it; Slang gives every such buffer its own
-// binding, and the engine fills it per draw.
-//===========
+public interface IMaterial {}
 
-// The pass draws objects: the draw binds each object's data.
-public interface IAcceptsObject
-{
-    property ConstantBuffer<ObjectData> object { get; }
-}
-
-// The pass draws objects that carry a material of this type.
-public interface IAcceptsMaterial
+// Draws every object whose material is a Material, as seen from its view.
+// The engine binds each object's material buffer per draw.
+public interface IObjectPass : IRenderPass
 {
     associatedtype Material : IMaterial;
+    property ViewData view { get; }
     property ConstantBuffer<Material> material { get; }
-}
-
-public interface IObjectPass : IRenderPass, IAcceptsObject, IAcceptsMaterial
-{
-    associatedtype ObjectVertex : IObjectVertexData;
-
-    // TODO: move the ability to override viewProj somewhere else where
-    // it makes more sense
-    float4x4 viewProj(ObjectData object);
-    Framebuffer shade(ObjectVertex vertex, FragmentContext ctx, Material material);
+    Output shade(Surface s);
 }
 
 public interface IFullscreenPass : IRenderPass
 {
-    Framebuffer shade(float2 uv);
+    Output shade(float2 uv);
 }
-
-public struct ObjectData
-{
-    public float4x4 model;
-    public float4x4 viewProj;
-    public float time;
-}
-
