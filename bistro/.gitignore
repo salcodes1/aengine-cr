@@ -1,0 +1,17 @@
+.dub
+docs.json
+__dummy.html
+docs/
+/bistro
+bistro.so
+bistro.dylib
+bistro.dll
+libbistro.a
+bistro.a
+bistro.lib
+bistro-test-*
+*.exe
+*.pdb
+*.o
+*.lst
+/media/pipeline.json

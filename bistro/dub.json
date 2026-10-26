@@ -1,0 +1,22 @@
+{
+	"description": "A minimal D application.",
+	"license": "proprietary",
+	"authors": [
+		"Alexandru Săndulescu"
+	],
+	"copyright": "Copyright © 2026, Alexandru Săndulescu",
+	"name": "bistro",
+	"dependencies": {
+		"bindbc-opengl": "~>1.1.1",
+		"bindbc-sdl": "~>2.2.0"
+	},
+	"versions": [
+		"GL_46",
+		"SDL_Image_3_2"
+	],
+	"preBuildCommands": [
+		"cmake -S ../tools/piper -B ../tools/piper/build",
+		"cmake --build ../tools/piper/build",
+		"../tools/piper/build/piper ../shaders bistro > media/pipeline.json"
+	]
+}

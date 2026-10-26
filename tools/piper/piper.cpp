@@ -158,69 +158,77 @@ static size_t binding(VariableLayoutReflection *v)
 // The plain-data fields of a buffer's contents and their byte offsets
 // (getSize()/getOffset() default to the Uniform category). Resource fields
 // take no uniform space and are left out.
-static json uniformLayout(TypeLayoutReflection *type)
+static void uniformFields(TypeLayoutReflection *type, json &fields, const std::string &prefix = "", size_t base = 0)
 {
-    json fields = json::object();
     for (unsigned i = 0; i < type->getFieldCount(); i++)
     {
         VariableLayoutReflection *f = type->getFieldByIndex(i);
-        if (f->getTypeLayout()->getSize() > 0)
-            fields[f->getName()] = {{"offset", f->getOffset()}, {"type", fullName(f->getType())}};
+        if (f->getTypeLayout()->getSize() == 0)
+            continue;
+        std::string name = prefix + f->getName();
+        size_t offset = base + f->getOffset();
+        if (f->getTypeLayout()->getKind() == TypeReflection::Kind::Struct)
+            uniformFields(f->getTypeLayout(), fields, name + ".", offset);
+        else
+            fields[name] = {{"offset", offset}, {"type", fullName(f->getType())}};
     }
-    return {{"size", type->getSize()}, {"fields", fields}};
 }
 
-// Lists the bindings of a linked stage, each named for its role, and the
-// targets it renders. A role is a variable's name: a global (`frame`,
-// `object`), a buffer field of the pass (`material`, `light`, ...), or
-// `pass` for the pass's own plain data. Every buffer's contents go into
-// `layouts` once, keyed by type, since a type is laid out the same in every
-// pass that binds it.
+// Records every buffer and texture under `var`. A buffer is named for its
+// variable (`frame`, `view`, `pass`, `material`, ...) and owns the textures
+// inside it. Every buffer's contents go into `layouts` once, keyed by type,
+// since a type is laid out the same in every pass that binds it.
 //
-// Slang gives each offset relative to its parent, so a binding is the sum of
-// the offsets along its path.
-static json reflectRoles(ProgramLayout *layout, json &layouts)
+// Slang gives each offset relative to its parent, so `base` is the binding
+// where the parent starts.
+static void reflectBindings(VariableLayoutReflection *var, size_t base, json &buffers, json &layouts, json *owner)
 {
-    json roles = json::object();
-
-    // `var` is a ConstantBuffer whose parent starts at binding `base`.
-    auto bindBuffer = [&](const std::string &role, VariableLayoutReflection *var, size_t base)
+    TypeLayoutReflection *type = var->getTypeLayout();
+    size_t at = base + binding(var);
+    switch (type->getKind())
     {
-        TypeLayoutReflection *buffer = var->getTypeLayout();
-        TypeLayoutReflection *data = buffer->getElementTypeLayout();
-        std::string type = fullName(data->getType());
-        layouts[type] = uniformLayout(data);
-        roles[role] = {{"type", type}, {"binding", base + binding(var) + binding(buffer->getContainerVarLayout())}};
-    };
+    case TypeReflection::Kind::ConstantBuffer:
+    {
+        VariableLayoutReflection *element = type->getElementVarLayout();
+        TypeLayoutReflection *data = element->getTypeLayout();
+        json &buffer = buffers[var->getName()];
+        buffer["type"] = fullName(data->getType());
+        if (data->getSize() > 0)
+        {
+            buffer["binding"] = at + binding(type->getContainerVarLayout());
+            json &layout = layouts[buffer["type"]];
+            layout["size"] = data->getSize();
+            uniformFields(data, layout["fields"]);
+        }
+        size_t contents = at + binding(element);
+        for (unsigned i = 0; i < data->getFieldCount(); i++)
+            reflectBindings(data->getFieldByIndex(i), contents, buffers, layouts, &buffer);
+        break;
+    }
+    case TypeReflection::Kind::Resource:
+        if (owner)
+            (*owner)["textures"][var->getName()] = at;
+        break;
+    case TypeReflection::Kind::Struct:
+        for (unsigned i = 0; i < type->getFieldCount(); i++)
+            reflectBindings(type->getFieldByIndex(i), at, buffers, layouts, owner);
+        break;
+    default:
+        break;
+    }
+}
+
+static json reflectProgram(ProgramLayout *layout, json &layouts)
+{
+    json buffers = json::object(), outputs = json::object();
 
     for (unsigned i = 0; i < layout->getParameterCount(); i++)
-        bindBuffer(layout->getParameterByIndex(i)->getName(), layout->getParameterByIndex(i), 0);
-
-    EntryPointReflection *entry = layout->getEntryPointByIndex(0);
-    VariableLayoutReflection *pass = nullptr;
-    for (unsigned i = 0; i < entry->getParameterCount(); i++)
-        if (std::string(entry->getParameterByIndex(i)->getName()) == "pass")
-            pass = entry->getParameterByIndex(i);
+        reflectBindings(layout->getParameterByIndex(i), 0, buffers, layouts, nullptr);
 
     // Entry-point parameters are laid out after the globals.
-    size_t entryStart = binding(entry->getVarLayout());
-    VariableLayoutReflection *contents = pass->getTypeLayout()->getElementVarLayout();
-    TypeLayoutReflection *passType = contents->getTypeLayout();
-    size_t fieldsStart = entryStart + binding(pass) + binding(contents);
-
-    // The pass's own plain data is a uniform block of its own, if it has any.
-    if (passType->getSize() > 0)
-        bindBuffer("pass", pass, entryStart);
-
-    for (unsigned i = 0; i < passType->getFieldCount(); i++)
-    {
-        VariableLayoutReflection *field = passType->getFieldByIndex(i);
-        auto kind = field->getTypeLayout()->getKind();
-        if (kind == TypeReflection::Kind::ConstantBuffer)
-            bindBuffer(field->getName(), field, fieldsStart);
-        else if (kind == TypeReflection::Kind::Resource) // a target some pass renders, read by name
-            roles["inputs"][field->getName()] = fieldsStart + binding(field);
-    }
+    EntryPointReflection *entry = layout->getEntryPointByIndex(0);
+    for (unsigned i = 0; i < entry->getParameterCount(); i++)
+        reflectBindings(entry->getParameterByIndex(i), binding(entry->getVarLayout()), buffers, layouts, nullptr);
 
     // Each output field is a target: its location, and its format from its
     // attribute (RGBA8 when it has none).
@@ -230,37 +238,37 @@ static json reflectRoles(ProgramLayout *layout, json &layouts)
         VariableLayoutReflection *target = result->getTypeLayout()->getFieldByIndex(i);
         VariableReflection *var = target->getVariable();
         std::string format = var->getUserAttributeCount() ? var->getUserAttributeByIndex(0)->getName() : "RGBA8";
-        roles["outputs"][target->getName()] = {
+        outputs[target->getName()] = {
             {"location", target->getOffset(ParameterCategory::VaryingOutput)}, {"format", format}};
     }
-    return roles;
+    return {{"buffers", buffers}, {"outputs", outputs}};
 }
 
 int main(int argc, char *argv[])
 {
     if (argc < 2)
     {
-        std::cerr << "Please specify the shaders directory!\n";
+        std::cerr << "Usage: piper <shaders directory> [module]\n";
         return 1;
     }
 
     ShaderCompiler compiler(argv[1]);
-    IModule *demoModule = compiler.engineModule ? compiler.loadModule("demo") : nullptr;
-    if (!demoModule)
+    IModule *userModule = compiler.engineModule ? compiler.loadModule(argc > 2 ? argv[2] : "demo") : nullptr;
+    if (!userModule)
         return 1;
 
     json layouts = json::object(), programs = json::object();
-    for (const std::string &name : passTypes(demoModule))
+    for (const std::string &name : passTypes(userModule))
     {
-        TypeReflection *pass = demoModule->getLayout()->findTypeByName(name.c_str());
-        ComPtr<IComponentType> vert = compiler.link(compiler.vert, demoModule, pass);
-        ComPtr<IComponentType> frag = compiler.link(compiler.frag, demoModule, pass);
+        TypeReflection *pass = userModule->getLayout()->findTypeByName(name.c_str());
+        ComPtr<IComponentType> vert = compiler.link(compiler.vert, userModule, pass);
+        ComPtr<IComponentType> frag = compiler.link(compiler.frag, userModule, pass);
         if (!vert || !frag)
             continue;
 
         // Both stages bind the same pass struct, so the fragment stage's
         // bindings stand for the program's.
-        json program = reflectRoles(frag->getLayout(), layouts);
+        json program = reflectProgram(frag->getLayout(), layouts);
         program["vert"] = ShaderCompiler::code(vert);
         program["frag"] = ShaderCompiler::code(frag);
         programs[name] = program;

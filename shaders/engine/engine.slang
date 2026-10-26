@@ -12,6 +12,7 @@ __include entrypoints;
 // ---------------------------------------------------------------------------
 
 [__AttributeUsage(_AttributeTargets.Var)] public struct RGBA16FAttribute {}
+[__AttributeUsage(_AttributeTargets.Var)] public struct RGBA32FAttribute {}
 [__AttributeUsage(_AttributeTargets.Var)] public struct RGB10A2Attribute {}
 [__AttributeUsage(_AttributeTargets.Var)] public struct R32FAttribute {}
 
@@ -60,12 +61,13 @@ public struct ObjectData
 public ConstantBuffer<ObjectData> object;
 
 // Per view: where a pass renders from (the camera, or a light for shadows).
-// A pass that needs one holds it as a field.
 public struct ViewData
 {
+    public float4x4 view;
     public float4x4 viewProj;
     public float3 position;
 }
+public ConstantBuffer<ViewData> view;
 
 // Vertex and Fragment RAW inputs
 
@@ -136,13 +138,9 @@ public interface IRenderPass
 
 public interface IMaterial {}
 
-// Draws every object whose material is a Material, as seen from its view.
-// The engine binds each object's material buffer per draw.
+// Draws objects as seen from its view.
 public interface IObjectPass : IRenderPass
 {
-    associatedtype Material : IMaterial;
-    property ViewData view { get; }
-    property ConstantBuffer<Material> material { get; }
     Output shade(Surface s);
 }
 

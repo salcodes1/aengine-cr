@@ -71,9 +71,7 @@ struct LightingPass<L : ILight> : IFullscreenPass
 [Depth(CompareOp.Always, false)]  // shows what is hidden: no depth test
 struct XRayPass<M : IXRay> : IObjectPass
 {
-    typealias Material = M;
     ConstantBuffer<M> material;
-    ViewData view;
     Sampler2D albedo, position;
 
     struct Output { [RGBA16F] float4 hdr; }
@@ -97,9 +95,7 @@ struct XRayPass<M : IXRay> : IObjectPass
 // material participating in this pass gets a draw call.
 struct GBufferPass<M : ILit> : IObjectPass
 {
-    typealias Material = M;
     ConstantBuffer<M> material;
-    ViewData view;
 
     struct Output
     {
@@ -117,12 +113,9 @@ struct GBufferPass<M : ILit> : IObjectPass
 }
 
 /// Renders depth as seen from the light.
-struct ShadowPass<M : IShadowCaster, L : ILight> : IObjectPass
+struct ShadowPass<M : IShadowCaster> : IObjectPass
 {
-    typealias Material = M;
     ConstantBuffer<M> material;
-    ConstantBuffer<L> light;
-    property ViewData view { get { return light.shadowView(); } }
 
     struct Output { [R32F] float4 shadow; }
     Output shade(Surface s)
