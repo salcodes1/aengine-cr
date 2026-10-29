@@ -98,7 +98,7 @@ final class Renderer
         screen.bind(true);
         glDisable(GL_DEPTH_TEST);
         use(sky, camera_view);
-        sky.bindTexture("pass", "hdri", hdr_texture.textureID);
+        sky.bindTexture("pass.hdri", hdr_texture.textureID);
         draw_fullscreen();
 
         // Shadow pass
@@ -120,12 +120,12 @@ final class Renderer
         use(composition, camera_view);
         composition.bind("pass", composition_pass);
         composition.bind("light", sun.block);
-        composition.bindTexture("pass", "position", g_position.texture);
-        composition.bindTexture("pass", "normal", g_normal.texture);
-        composition.bindTexture("pass", "albedoRoughness", g_albedo_roughness.texture);
-        composition.bindTexture("pass", "metallic", g_metallic.texture);
-        composition.bindTexture("pass", "shadow", shadow_map.texture);
-        composition.bindTexture("pass", "hdri", hdr_texture.textureID);
+        composition.bindTexture("pass.position", g_position.texture);
+        composition.bindTexture("pass.normal", g_normal.texture);
+        composition.bindTexture("pass.albedoRoughness", g_albedo_roughness.texture);
+        composition.bindTexture("pass.metallic", g_metallic.texture);
+        composition.bindTexture("pass.shadow", shadow_map.texture);
+        composition.bindTexture("pass.hdri", hdr_texture.textureID);
         draw_fullscreen();
     }
 

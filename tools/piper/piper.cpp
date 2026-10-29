@@ -32,10 +32,9 @@ struct ShaderCompiler
     IModule *engineModule = nullptr;
     ComPtr<IEntryPoint> vert, frag;
 
-    explicit ShaderCompiler(const std::string &shaderDir)
+    explicit ShaderCompiler(const std::string &engineDir)
     {
-        std::string engineDir = shaderDir + "/engine";
-        const char *searchPaths[] = {shaderDir.c_str(), engineDir.c_str()};
+        const char *searchPaths[] = {engineDir.c_str()};
 
         createGlobalSession(globalSession.writeRef());
 
@@ -100,6 +99,32 @@ struct ShaderCompiler
         }
         return (const char *)code->getBufferPointer();
     }
+
+    std::string generatePipelineJson(const char* name, const char* userCode) {
+        std::string namePlusSlang(name);
+        namePlusSlang += ".slang";
+
+        IModule *userModule = session->loadModuleFromSourceString(name, namePlusSlang.c_str(), userCode);
+
+        json layouts = json::object(), programs = json::object();
+        for (const std::string &name : extractConcretePassTypes(userModule))
+        {
+            TypeReflection *pass = userModule->getLayout()->findTypeByName(name.c_str());
+            ComPtr<IComponentType> vert = link(this->vert, userModule, pass);
+            ComPtr<IComponentType> frag = link(this->frag, userModule, pass);
+            if (!vert || !frag)
+                continue;
+
+            // Both stages bind the same pass struct, so the fragment stage's
+            // bindings stand for the program's.
+            json program = reflectProgram(frag->getLayout(), layouts);
+            program["vert"] = ShaderCompiler::code(vert);
+            program["frag"] = ShaderCompiler::code(frag);
+            programs[name] = program;
+        }
+
+        return json{{"layouts", layouts}, {"programs", programs}}.dump(2);
+    }
 };
 
 // Every way to fill `count` type arguments from `structs`: "A", "A, B", ...
@@ -121,7 +146,7 @@ static std::vector<std::string> argumentLists(const std::vector<std::string> &st
 // to every combination of structs. findTypeByName returns null when a
 // generic's constraints aren't met, so whatever resolves and is an
 // IRenderPass is a pass.
-static std::vector<std::string> passTypes(IModule *module)
+static std::vector<std::string> extractConcretePassTypes(IModule *module)
 {
     std::vector<std::string> structs, passes;
     std::vector<std::pair<std::string, unsigned>> generics; // name, type parameter count
@@ -175,23 +200,25 @@ static void uniformFields(TypeLayoutReflection *type, json &fields, const std::s
 }
 
 // Records every buffer and texture under `var`. A buffer is named for its
-// variable (`frame`, `view`, `pass`, `material`, ...) and owns the textures
-// inside it. Every buffer's contents go into `layouts` once, keyed by type,
-// since a type is laid out the same in every pass that binds it.
+// variable (`frame`, `view`, `pass`, `material`, ...), a texture by its path
+// from the buffer it is in (`pass.hdri`, `material.albedoMap`). Every buffer's
+// contents go into `layouts` once, keyed by type, since a type is laid out the
+// same in every pass that binds it.
 //
 // Slang gives each offset relative to its parent, so `base` is the binding
 // where the parent starts.
-static void reflectBindings(VariableLayoutReflection *var, size_t base, json &buffers, json &layouts, json *owner)
+static void reflectBindings(VariableLayoutReflection *var, size_t base, const std::string &path, json &program, json &layouts)
 {
     TypeLayoutReflection *type = var->getTypeLayout();
     size_t at = base + binding(var);
+    std::string name = path + var->getName();
     switch (type->getKind())
     {
     case TypeReflection::Kind::ConstantBuffer:
     {
         VariableLayoutReflection *element = type->getElementVarLayout();
         TypeLayoutReflection *data = element->getTypeLayout();
-        json &buffer = buffers[var->getName()];
+        json &buffer = program["buffers"][var->getName()];
         buffer["type"] = fullName(data->getType());
         if (data->getSize() > 0)
         {
@@ -202,16 +229,15 @@ static void reflectBindings(VariableLayoutReflection *var, size_t base, json &bu
         }
         size_t contents = at + binding(element);
         for (unsigned i = 0; i < data->getFieldCount(); i++)
-            reflectBindings(data->getFieldByIndex(i), contents, buffers, layouts, &buffer);
+            reflectBindings(data->getFieldByIndex(i), contents, std::string(var->getName()) + ".", program, layouts);
         break;
     }
     case TypeReflection::Kind::Resource:
-        if (owner)
-            (*owner)["textures"][var->getName()] = at;
+        program["textures"][name] = at;
         break;
     case TypeReflection::Kind::Struct:
         for (unsigned i = 0; i < type->getFieldCount(); i++)
-            reflectBindings(type->getFieldByIndex(i), at, buffers, layouts, owner);
+            reflectBindings(type->getFieldByIndex(i), at, name + ".", program, layouts);
         break;
     default:
         break;
@@ -220,15 +246,15 @@ static void reflectBindings(VariableLayoutReflection *var, size_t base, json &bu
 
 static json reflectProgram(ProgramLayout *layout, json &layouts)
 {
-    json buffers = json::object(), outputs = json::object();
+    json program = {{"buffers", json::object()}, {"textures", json::object()}, {"outputs", json::object()}};
 
     for (unsigned i = 0; i < layout->getParameterCount(); i++)
-        reflectBindings(layout->getParameterByIndex(i), 0, buffers, layouts, nullptr);
+        reflectBindings(layout->getParameterByIndex(i), 0, "", program, layouts);
 
     // Entry-point parameters are laid out after the globals.
     EntryPointReflection *entry = layout->getEntryPointByIndex(0);
     for (unsigned i = 0; i < entry->getParameterCount(); i++)
-        reflectBindings(entry->getParameterByIndex(i), binding(entry->getVarLayout()), buffers, layouts, nullptr);
+        reflectBindings(entry->getParameterByIndex(i), binding(entry->getVarLayout()), "", program, layouts);
 
     // Each output field is a target: its location, and its format from its
     // attribute (RGBA8 when it has none).
@@ -238,42 +264,23 @@ static json reflectProgram(ProgramLayout *layout, json &layouts)
         VariableLayoutReflection *target = result->getTypeLayout()->getFieldByIndex(i);
         VariableReflection *var = target->getVariable();
         std::string format = var->getUserAttributeCount() ? var->getUserAttributeByIndex(0)->getName() : "RGBA8";
-        outputs[target->getName()] = {
+        program["outputs"][target->getName()] = {
             {"location", target->getOffset(ParameterCategory::VaryingOutput)}, {"format", format}};
     }
-    return {{"buffers", buffers}, {"outputs", outputs}};
+    return program;
 }
 
 int main(int argc, char *argv[])
 {
-    if (argc < 2)
+    if (argc < 3)
     {
-        std::cerr << "Usage: piper <shaders directory> [module]\n";
+        std::cerr << "Usage: piper <shader engine directory> <user module>\n";
         return 1;
     }
 
     ShaderCompiler compiler(argv[1]);
-    IModule *userModule = compiler.engineModule ? compiler.loadModule(argc > 2 ? argv[2] : "demo") : nullptr;
-    if (!userModule)
-        return 1;
+    std::iostream fin(argv[2]);
+    std::cout << compiler.generatePipelineJson(argv[2], )
 
-    json layouts = json::object(), programs = json::object();
-    for (const std::string &name : passTypes(userModule))
-    {
-        TypeReflection *pass = userModule->getLayout()->findTypeByName(name.c_str());
-        ComPtr<IComponentType> vert = compiler.link(compiler.vert, userModule, pass);
-        ComPtr<IComponentType> frag = compiler.link(compiler.frag, userModule, pass);
-        if (!vert || !frag)
-            continue;
-
-        // Both stages bind the same pass struct, so the fragment stage's
-        // bindings stand for the program's.
-        json program = reflectProgram(frag->getLayout(), layouts);
-        program["vert"] = ShaderCompiler::code(vert);
-        program["frag"] = ShaderCompiler::code(frag);
-        programs[name] = program;
-    }
-
-    std::cout << json{{"layouts", layouts}, {"programs", programs}}.dump(2) << "\n";
     return 0;
 }

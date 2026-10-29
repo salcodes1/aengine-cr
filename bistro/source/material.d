@@ -40,7 +40,7 @@ class PBRMaterial
     {
         string role = program.role_of(block.type);
         program.bind(role, block);
-        program.bindTexture(role, "albedoMap", map_albedo.textureID);
-        program.bindTexture(role, "normalMap", map_normal.textureID);
+        program.bindTexture(role ~ ".albedoMap", map_albedo.textureID);
+        program.bindTexture(role ~ ".normalMap", map_normal.textureID);
     }
 }

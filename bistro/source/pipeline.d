@@ -23,7 +23,6 @@ struct Buffer
 {
     string type;
     int binding = -1;
-    uint[string] textures;
 }
 
 struct Output
@@ -70,6 +69,7 @@ final class Program
 {
     uint programID;
     Buffer[string] buffers;
+    uint[string] textures;
     Output[string] outputs;
 
     this(JSONValue json)
@@ -79,11 +79,11 @@ final class Program
             Buffer buffer = Buffer(value["type"].str);
             if (auto binding = "binding" in value)
                 buffer.binding = cast(int) binding.integer;
-            if (auto textures = "textures" in value)
-                foreach (name, unit; textures.object)
-                    buffer.textures[name] = cast(uint) unit.integer;
             buffers[role] = buffer;
         }
+
+        foreach (path, unit; json["textures"].object)
+            textures[path] = cast(uint) unit.integer;
 
         foreach (name, output; json["outputs"].object)
             outputs[name] = Output(cast(uint) output["location"].integer, output["format"].str);
@@ -128,10 +128,10 @@ final class Program
         block.bind(buffers[role].binding);
     }
 
-    void bindTexture(string role, string name, uint texture)
+    void bindTexture(string path, uint texture)
     {
-        assert(role in buffers && name in buffers[role].textures, "Texture not found: " ~ role ~ "." ~ name);
-        glBindTextureUnit(buffers[role].textures[name], texture);
+        assert(path in textures, "Texture not found: " ~ path);
+        glBindTextureUnit(textures[path], texture);
     }
 
     private uint compile(GLenum type, string src)
