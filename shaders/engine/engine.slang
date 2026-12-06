@@ -113,7 +113,6 @@ public struct FullscreenVertex
     public float2 uv;
 }
 
-// What a material sees of the fragment it shades.
 public struct Surface
 {
     public ObjectVertex vertex;
@@ -138,7 +137,6 @@ public interface IRenderPass
 
 public interface IMaterial {}
 
-// Draws objects as seen from its view.
 public interface IObjectPass : IRenderPass
 {
     Output shade(Surface s);

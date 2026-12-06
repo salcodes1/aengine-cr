@@ -1,11 +1,7 @@
-// A user pipeline: concepts, materials and passes. Nothing here
-// mentions entry points, bindings or pass order; the engine derives them.
-// The passes are declared out of order on purpose.
 import engine;
 
 // ===== Passes =====
 
-/// Tonemaps the lit image onto the window.
 struct PresentPass : IFullscreenPass
 {
     Sampler2D hdr;
@@ -21,7 +17,6 @@ struct PresentPass : IFullscreenPass
     }
 }
 
-/// Deferred lighting: one light plus ambient.
 struct LightingPass<L : ILight> : IFullscreenPass
 {
     ConstantBuffer<L> light;
@@ -112,7 +107,6 @@ struct GBufferPass<M : ILit> : IObjectPass
     }
 }
 
-/// Renders depth as seen from the light.
 struct ShadowPass<M : IShadowCaster> : IObjectPass
 {
     ConstantBuffer<M> material;
@@ -150,7 +144,6 @@ interface ILight
     LightData incoming(float3 p);
 }
 
-// Every lit material casts an opaque shadow unless it says otherwise.
 extension<T : ILit> T : IShadowCaster
 {
     ShadowData shadow(Surface s) { return { 1.0 }; }

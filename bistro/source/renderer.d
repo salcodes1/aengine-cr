@@ -3,6 +3,7 @@ module renderer;
 import bindbc.opengl;
 import std.algorithm : any;
 import std.datetime.stopwatch;
+import std.format : format;
 import linear;
 
 import obj_scene;
@@ -11,6 +12,7 @@ import uniform_block;
 import render_target;
 import light;
 import texture;
+import ui;
 
 final class Renderer
 {
@@ -20,6 +22,9 @@ final class Renderer
     private Program sky, shadow, gbuffer, composition;
     private UniformBlock frame, object, camera_view, composition_pass;
     private DirectionalLight sun;
+    private UIRect fps_bg;
+    private TextLine fps_text;
+    private UIGraph fps_graph;
 
     private RenderTarget shadow_map;
     private RenderTarget g_position, g_normal, g_albedo_roughness, g_metallic;
@@ -27,7 +32,9 @@ final class Renderer
 
     private SkyboxTexture hdr_texture;
     private GLuint quad_vao, quad_vbo;
-    private StopWatch timer;
+    private StopWatch timer, fps_timer, graph_timer;
+    private uint fps_frames = 0;
+    private uint graph_frames = 0;
 
     this(Pipeline pipeline)
     {
@@ -65,6 +72,11 @@ final class Renderer
 
         hdr_texture = new SkyboxTexture("./media/hdr/citrus_orchard_road_puresky.jpg");
 
+        fps_text = new TextLine(pipeline, "FPS: --", vec2(0.02f, 0.935f), 0.04f, vec4(1.0f, 1.0f, 1.0f, 1.0f));
+        vec2 fps_pad = vec2(0.01f, 0.01f);
+        fps_bg = new UIRect(pipeline, fps_text.tl - fps_pad, fps_text.br + fps_pad, vec4(0.0f, 0.0f, 0.0f, 0.6f));
+        fps_graph = new UIGraph(pipeline, vec2(0.01f, 0.815f), vec2(0.21f, 0.915f));
+
         float[6] quad = [-1, -1, 3, -1, -1, 3];
         glCreateBuffers(1, &quad_vbo);
         glNamedBufferStorage(quad_vbo, quad.sizeof, quad.ptr, 0);
@@ -75,6 +87,8 @@ final class Renderer
         glVertexArrayAttribBinding(quad_vao, 0, 0);
 
         timer = StopWatch(AutoStart.yes);
+        fps_timer = StopWatch(AutoStart.yes);
+        graph_timer = StopWatch(AutoStart.yes);
     }
 
     public void render(ObjScene scene)
@@ -106,12 +120,14 @@ final class Renderer
         glEnable(GL_DEPTH_TEST);
         use(shadow, sun.shadow_view);
         draw_objects(shadow, scene);
+        glFlush();
 
         // Geometry pass
         gbuffer_fb.bind(true);
         glPolygonMode(GL_FRONT_AND_BACK, show_wireframe ? GL_LINE : GL_FILL);
         use(gbuffer, camera_view);
         draw_objects(gbuffer, scene);
+        glFlush();
 
         // Lighting pass
         glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
@@ -126,6 +142,38 @@ final class Renderer
         composition.bindTexture("pass.metallic", g_metallic.texture);
         composition.bindTexture("pass.shadow", shadow_map.texture);
         composition.bindTexture("pass.hdri", hdr_texture.textureID);
+        draw_fullscreen();
+
+        fps_frames++;
+        long elapsed_ms = fps_timer.peek.total!"msecs";
+        if (elapsed_ms >= 250)
+        {
+            float fps = fps_frames * 1000.0f / elapsed_ms;
+            fps_text.set_text(format("FPS: %.0f", fps));
+            vec2 fps_pad = vec2(0.01f, 0.01f);
+            fps_bg.set_bounds(fps_text.tl - fps_pad, fps_text.br + fps_pad);
+            fps_frames = 0;
+            fps_timer.reset();
+        }
+
+        graph_frames++;
+        long graph_ms = graph_timer.peek.total!"msecs";
+        if (graph_ms >= 50)
+        {
+            fps_graph.push(graph_frames * 1000.0f / graph_ms);
+            graph_frames = 0;
+            graph_timer.reset();
+        }
+
+        draw_ui(fps_bg);
+        draw_ui(fps_text);
+        draw_ui(fps_graph);
+    }
+
+    private void draw_ui(UIElement element)
+    {
+        use(element.get_program(), camera_view);
+        element.bind();
         draw_fullscreen();
     }
 

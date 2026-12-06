@@ -25,15 +25,30 @@ final class UniformBlock
     {
         auto f = field in layout.fields;
         assert(f !is null, "Uniform field not found: " ~ field);
+        write_at(f.offset, value);
+    }
 
+
+    // for arrays inside constant buffer
+    void set(T)(string field, size_t index, T value)
+    {
+        auto f = field in layout.fields;
+        assert(f !is null, "Uniform field not found: " ~ field);
+        write_at(f.offset + index * 16, value);
+    }
+
+    private void write_at(T)(size_t offset, T value)
+    {
         static if (is(T == mat4))
             float[16] bytes = value.Data();
         else static if (is(T == vec3))
             float[3] bytes = [value.x, value.y, value.z];
+        else static if (is(T == vec4))
+            float[4] bytes = [value.x, value.y, value.z, value.w];
         else
             T bytes = value;
 
-        data[f.offset .. f.offset + bytes.sizeof] = (cast(ubyte*)&bytes)[0 .. bytes.sizeof];
+        data[offset .. offset + bytes.sizeof] = (cast(ubyte*)&bytes)[0 .. bytes.sizeof];
     }
 
     void upload()

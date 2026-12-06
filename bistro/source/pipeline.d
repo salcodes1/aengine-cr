@@ -71,6 +71,7 @@ final class Program
     Buffer[string] buffers;
     uint[string] textures;
     Output[string] outputs;
+    string blend_mode;
 
     this(JSONValue json)
     {
@@ -107,11 +108,15 @@ final class Program
 
         glDeleteShader(vert);
         glDeleteShader(frag);
+
+        blend_mode = json["blend_mode"].str;
     }
 
     void use()
     {
         glUseProgram(programID);
+        set_blend_mode();
+
     }
 
     string role_of(string type)
@@ -150,5 +155,23 @@ final class Program
             assert(0, "Shader compile error: " ~ log.fromStringz);
         }
         return id;
+    }
+
+    private void set_blend_mode() {
+        final switch(blend_mode) {
+            case "opaque": {
+                glDisable(GL_BLEND);
+                break;
+            }
+            case "alpha_over": {
+                glEnable(GL_BLEND);
+                glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                break;
+            }
+            case "additive": {
+                glEnable(GL_BLEND);
+                glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+            }
+        }
     }
 }

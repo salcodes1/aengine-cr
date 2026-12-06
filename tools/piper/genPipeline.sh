@@ -1,5 +1,4 @@
-cd build
-cmake --build .
+cmake -S . -B build
+cmake --build build
 
-cd ..
-build/piper ../../shaders
+build/piper ../../shaders/engine ../../shaders/bistro.slang > ../../bistro/media/pipeline.json

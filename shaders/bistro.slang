@@ -238,6 +238,125 @@ struct DirectionalLight : ILight
     }
 }
 
+//==== UI
+
+struct UIRect {
+    float2 tl, br;
+}
+
+interface IUIRectShading {
+    float4 shade(float2 uv);
+}
+
+[Blend(BlendMode.AlphaOver)]
+struct UIRectPass<T: IUIRectShading> : IFullscreenPass {
+    ConstantBuffer<UIRect> bbox;
+    ConstantBuffer<T> rect;
+
+    struct Output {
+        float4 color;
+    }
+
+    Output shade(float2 uv) {
+        if (uv.x < bbox.tl.x || uv.y < bbox.tl.y || uv.x > bbox.br.x || uv.y > bbox.br.y) {
+            return Output(float4(0.0));
+        }
+
+        // pass UV coordinates in local space for the rect
+        return Output(rect.shade((uv - bbox.tl) / (bbox.br - bbox.tl)));
+    }
+}
+
+//=== UI Shaders
+
+struct UIRectSolid : IUIRectShading {
+    struct Settings {
+        float4 color;
+    }
+    ConstantBuffer<Settings> ui_settings;
+
+    float4 shade(float2 uv) {
+        return float4(ui_settings.color);
+    }
+}
+
+[Blend(BlendMode.AlphaOver)]
+struct UITextLineRender : IUIRectShading {
+    struct TextData {
+        uint length;
+        uint text[256];
+        float4 color;
+    }
+    Sampler2D fontAtlas;
+    ConstantBuffer<TextData> textData;
+
+    float2 uvForChar(uint ch, float2 uv) {
+        int index = int(ch) - 32;
+        float col = index % 16;
+        float row = 5 - (index / 16);
+
+        return (float2(col, row) + uv) / float2(16.0, 6.0);
+    }
+
+    float4 shade(float2 uv) {
+        if (textData.length == 0) {
+            return float4(0.0);
+        }
+        float x = uv.x * textData.length;
+        uint index = min(uint(floor(x)), textData.length - 1);
+        float2 charUV = float2(frac(x), uv.y);
+        float alpha = fontAtlas.Sample(uvForChar(textData.text[index], charUV)).r;
+        return float4(textData.color.rgb, textData.color.a * alpha);
+    }
+}
+
+[Blend(BlendMode.Additive)]
+struct UIGraph : IUIRectShading {
+    static const uint N = 128;
+    static const float lineWidth = 0.03;
+
+    struct Data {
+        uint head;
+        float samples[N];
+        float maxValue;
+        float refValue;
+        float4 bgColor;
+        float4 fillColor;
+        float4 lineColor;
+    }
+    ConstantBuffer<Data> graphData;
+
+    float4 shade(float2 uv) {
+        float fx = uv.x * (N - 1);
+        uint fxd = min(uint(fx), N - 2);
+        uint cur = floor((graphData.head + fxd) % N);
+        uint nxt = (cur + 1) % N;
+
+        // get value (y-axis) for the current uv (interpolate between floor sample and next sample)
+        float h = lerp(graphData.samples[cur], graphData.samples[nxt], fx - float(fxd)) / graphData.maxValue;
+
+        // draw line width (when uv height is within linewWidth of sampled height)
+        if (abs(uv.y - h) < lineWidth) {
+            return graphData.lineColor;
+        }
+
+        // if uv height is smaller, means we're below the graph so draw fill gradient
+        if (uv.y < h) {
+            float fade = uv.y;
+            return float4(graphData.fillColor.rgb, graphData.fillColor.a * fade);
+        }
+
+        // draw reference line (atp uv height is below ref)
+        float refY = graphData.refValue / max(graphData.maxValue, 0.001);
+        if (abs(uv.y - refY) < 0.01) {
+            return float4(1.0, 1.0, 1.0, 0.25);
+        }
+
+        // else just draw background
+        return graphData.bgColor;
+    }
+}
+
 // ===== Shading functions
 
 // useful ref: https://stackoverflow.com/questions/47819607/convert-cubemap-coordinates-to-equivalents-in-equirectangular

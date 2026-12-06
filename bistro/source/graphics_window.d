@@ -30,7 +30,7 @@ class OpenGLWindow : GraphicsWindow{
 				SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
 
 				// Create an application window using OpenGL that supports SDL
-				mWindow = SDL_CreateWindow(title.toStringz, 1920, 1080, SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
+				mWindow = SDL_CreateWindow(title.toStringz, 2560, 1440, SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
 
 				// Create the OpenGL context and associate it with our window
 				mContext = SDL_GL_CreateContext(mWindow);

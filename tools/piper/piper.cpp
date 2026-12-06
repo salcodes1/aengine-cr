@@ -1,4 +1,7 @@
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -22,110 +25,6 @@ static void printDiagnostics(IBlob *diag)
     if (diag)
         std::cerr << (const char *)diag->getBufferPointer();
 }
-
-// Loads the shader modules and compiles a pass type through the engine's
-// vert<P>/frag<P> entry points.
-struct ShaderCompiler
-{
-    ComPtr<IGlobalSession> globalSession;
-    ComPtr<ISession> session;
-    IModule *engineModule = nullptr;
-    ComPtr<IEntryPoint> vert, frag;
-
-    explicit ShaderCompiler(const std::string &engineDir)
-    {
-        const char *searchPaths[] = {engineDir.c_str()};
-
-        createGlobalSession(globalSession.writeRef());
-
-        TargetDesc target;
-        target.format = SLANG_GLSL;
-        target.profile = globalSession->findProfile("glsl_460");
-
-        SessionDesc desc;
-        desc.targets = &target;
-        desc.targetCount = 1;
-        desc.searchPaths = searchPaths;
-        desc.searchPathCount = 2;
-        globalSession->createSession(desc, session.writeRef());
-
-        engineModule = loadModule("engine");
-        if (engineModule)
-        {
-            engineModule->findEntryPointByName("vert", vert.writeRef());
-            engineModule->findEntryPointByName("frag", frag.writeRef());
-        }
-    }
-
-    IModule *loadModule(const char *name)
-    {
-        ComPtr<IBlob> diag;
-        IModule *module = session->loadModule(name, diag.writeRef());
-        if (!module)
-            printDiagnostics(diag);
-        return module;
-    }
-
-    // One stage specialized with the pass and linked on its own, so both
-    // stages number their bindings from 0 and agree on them. The modules are
-    // part of the program so their global parameters get laid out.
-    ComPtr<IComponentType> link(IEntryPoint *stage, IModule *userModule, TypeReflection *pass)
-    {
-        SpecializationArg arg = SpecializationArg::fromType(pass);
-        ComPtr<IComponentType> specialized, program, linked;
-        ComPtr<IBlob> diag;
-        if (SLANG_FAILED(stage->specialize(&arg, 1, specialized.writeRef(), diag.writeRef())))
-        {
-            printDiagnostics(diag);
-            return nullptr;
-        }
-        IComponentType *parts[] = {engineModule, userModule, specialized};
-        if (SLANG_FAILED(session->createCompositeComponentType(parts, 3, program.writeRef(), diag.writeRef())) ||
-            SLANG_FAILED(program->link(linked.writeRef(), diag.writeRef())))
-        {
-            printDiagnostics(diag);
-            return nullptr;
-        }
-        return linked;
-    }
-
-    static std::string code(IComponentType *linked)
-    {
-        ComPtr<IBlob> code, diag;
-        if (SLANG_FAILED(linked->getEntryPointCode(0, 0, code.writeRef(), diag.writeRef())))
-        {
-            printDiagnostics(diag);
-            return "";
-        }
-        return (const char *)code->getBufferPointer();
-    }
-
-    std::string generatePipelineJson(const char* name, const char* userCode) {
-        std::string namePlusSlang(name);
-        namePlusSlang += ".slang";
-
-        IModule *userModule = session->loadModuleFromSourceString(name, namePlusSlang.c_str(), userCode);
-
-        json layouts = json::object(), programs = json::object();
-        for (const std::string &name : extractConcretePassTypes(userModule))
-        {
-            TypeReflection *pass = userModule->getLayout()->findTypeByName(name.c_str());
-            ComPtr<IComponentType> vert = link(this->vert, userModule, pass);
-            ComPtr<IComponentType> frag = link(this->frag, userModule, pass);
-            if (!vert || !frag)
-                continue;
-
-            // Both stages bind the same pass struct, so the fragment stage's
-            // bindings stand for the program's.
-            json program = reflectProgram(frag->getLayout(), layouts);
-            program["vert"] = ShaderCompiler::code(vert);
-            program["frag"] = ShaderCompiler::code(frag);
-            programs[name] = program;
-        }
-
-        return json{{"layouts", layouts}, {"programs", programs}}.dump(2);
-    }
-};
 
 // Every way to fill `count` type arguments from `structs`: "A", "A, B", ...
 static std::vector<std::string> argumentLists(const std::vector<std::string> &structs, unsigned count)
@@ -267,8 +166,131 @@ static json reflectProgram(ProgramLayout *layout, json &layouts)
         program["outputs"][target->getName()] = {
             {"location", target->getOffset(ParameterCategory::VaryingOutput)}, {"format", format}};
     }
+
     return program;
 }
+
+struct ShaderCompiler
+{
+    ComPtr<IGlobalSession> globalSession;
+    ComPtr<ISession> session;
+    IModule *engineModule = nullptr;
+    ComPtr<IEntryPoint> vert, frag;
+
+    explicit ShaderCompiler(const std::string &engineDir)
+    {
+        const char *searchPaths[] = {engineDir.c_str()};
+
+        createGlobalSession(globalSession.writeRef());
+
+        TargetDesc target;
+        target.format = SLANG_GLSL;
+        target.profile = globalSession->findProfile("glsl_460");
+
+        SessionDesc desc;
+        desc.targets = &target;
+        desc.targetCount = 1;
+        desc.searchPaths = searchPaths;
+        desc.searchPathCount = 1;
+        globalSession->createSession(desc, session.writeRef());
+
+        engineModule = loadModule("engine");
+        if (engineModule)
+        {
+            engineModule->findEntryPointByName("vert", vert.writeRef());
+            engineModule->findEntryPointByName("frag", frag.writeRef());
+        }
+    }
+
+    IModule *loadModule(const char *name)
+    {
+        ComPtr<IBlob> diag;
+        IModule *module = session->loadModule(name, diag.writeRef());
+        if (!module)
+            printDiagnostics(diag);
+        return module;
+    }
+
+    ComPtr<IComponentType> link(IEntryPoint *stage, IModule *userModule, TypeReflection *pass)
+    {
+        SpecializationArg arg = SpecializationArg::fromType(pass);
+        ComPtr<IComponentType> specialized, program, linked;
+        ComPtr<IBlob> diag;
+        if (SLANG_FAILED(stage->specialize(&arg, 1, specialized.writeRef(), diag.writeRef())))
+        {
+            printDiagnostics(diag);
+            return nullptr;
+        }
+        IComponentType *parts[] = {engineModule, userModule, specialized};
+        if (SLANG_FAILED(session->createCompositeComponentType(parts, 3, program.writeRef(), diag.writeRef())) ||
+            SLANG_FAILED(program->link(linked.writeRef(), diag.writeRef())))
+        {
+            printDiagnostics(diag);
+            return nullptr;
+        }
+        return linked;
+    }
+
+    static std::string code(IComponentType *linked)
+    {
+        ComPtr<IBlob> code, diag;
+        if (SLANG_FAILED(linked->getEntryPointCode(0, 0, code.writeRef(), diag.writeRef())))
+        {
+            printDiagnostics(diag);
+            return "";
+        }
+        return (const char *)code->getBufferPointer();
+    }
+
+    std::string generatePipelineJson(const char *moduleName, const char *userCode)
+    {
+        std::string namePlusSlang(moduleName);
+        namePlusSlang += ".slang";
+
+        ComPtr<IBlob> diag;
+        IModule *userModule = session->loadModuleFromSourceString(moduleName, namePlusSlang.c_str(), userCode, diag.writeRef());
+        if (!userModule)
+        {
+            printDiagnostics(diag);
+            return "";
+        }
+
+        json layouts = json::object(), programs = json::object();
+        for (const std::string &name : extractConcretePassTypes(userModule))
+        {
+            TypeReflection *pass = userModule->getLayout()->findTypeByName(name.c_str());
+            ComPtr<IComponentType> vert = link(this->vert, userModule, pass);
+            ComPtr<IComponentType> frag = link(this->frag, userModule, pass);
+            if (!vert || !frag)
+                continue;
+
+            json program = reflectProgram(frag->getLayout(), layouts);
+            program["vert"] = ShaderCompiler::code(vert);
+            program["frag"] = ShaderCompiler::code(frag);
+            programs[name] = program;
+
+            // Check for blend requirements
+            programs[name]["blend_mode"] = "opaque";
+
+            for (unsigned int i = 0; i < pass->getUserAttributeCount(); i++) {
+                slang::UserAttribute *attr = pass->getUserAttributeByIndex(i);
+                if(!strcmp(attr->getName(), "Blend")) {
+                    int val;
+                    attr->getArgumentValueInt(0, &val);
+                    if(val == 1) {
+                        programs[name]["blend_mode"] = "alpha_over";
+                    } else if(val == 2) {
+                        programs[name]["blend_mode"] = "additive";
+                    }
+
+                }
+
+            }
+        }
+
+        return json{{"layouts", layouts}, {"programs", programs}}.dump(2);
+    }
+};
 
 int main(int argc, char *argv[])
 {
@@ -279,8 +301,23 @@ int main(int argc, char *argv[])
     }
 
     ShaderCompiler compiler(argv[1]);
-    std::iostream fin(argv[2]);
-    std::cout << compiler.generatePipelineJson(argv[2], )
+    if (!compiler.engineModule)
+        return 1;
 
+    std::ifstream fin(argv[2]);
+    if (!fin)
+    {
+        std::cerr << "Cannot open " << argv[2] << "\n";
+        return 1;
+    }
+    std::stringstream source;
+    source << fin.rdbuf();
+
+    std::string name = std::filesystem::path(argv[2]).stem().string();
+    std::string pipeline = compiler.generatePipelineJson(name.c_str(), source.str().c_str());
+    if (pipeline.empty())
+        return 1;
+
+    std::cout << pipeline << "\n";
     return 0;
 }

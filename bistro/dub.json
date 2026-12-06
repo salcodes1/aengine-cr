@@ -17,6 +17,6 @@
 	"preBuildCommands": [
 		"cmake -S ../tools/piper -B ../tools/piper/build",
 		"cmake --build ../tools/piper/build",
-		"../tools/piper/build/piper ../shaders bistro > media/pipeline.json"
+		"../tools/piper/build/piper ../shaders/engine ../shaders/bistro.slang > media/pipeline.json"
 	]
 }
