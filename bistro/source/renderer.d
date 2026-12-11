@@ -91,6 +91,15 @@ final class Renderer
         graph_timer = StopWatch(AutoStart.yes);
     }
 
+    public void resize(int width, int height)
+    {
+        if (width > 0 && height > 0)
+        {
+            screen.width = width;
+            screen.height = height;
+        }
+    }
+
     public void render(ObjScene scene)
     {
         auto camera = scene.camera;

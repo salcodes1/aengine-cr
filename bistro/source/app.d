@@ -43,6 +43,10 @@ void main()
 			}
 		}
 
+		int w, h;
+		SDL_GetWindowSizeInPixels(window.mWindow, &w, &h);
+		renderer.resize(w, h);
+
 		renderer.render(scene);
 		SDL_GL_SwapWindow(window.mWindow);
 	}
